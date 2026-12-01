@@ -1,19 +1,12 @@
 # my_team.py
-# ---------------
-# Equipo v4.4 para el EUTOPIA Pacman Contest (Autonomous Systems, EMAI 2026-27).
+# Pacman Capture the Flag agent for the EUTOPIA contest.
 #
-# Estructura:
-#   - PARAMS: números que controlan el comportamiento. Los ajusta
-#     automáticamente tools/aprender.py jugando contra nuestros rivales.
-#   - EnemyTracker: estimación compartida de dónde están los rivales ocultos
-#     (sonar, is_pacman, comida que desaparece, respawns).
-#   - TeamBrain: decide el ROL de cada agente en cada turno (adaptación
-#     dentro de la partida) y coordina a quién persigue cada uno.
-#   - SmartAgent: un único tipo de agente que sabe atacar, incursionar y
-#     defender; el rol se lo da el TeamBrain.
+# PARAMS       numbers that drive the behaviour; tools/aprender.py tunes them offline.
+# EnemyTracker shared belief over where the hidden opponents are.
+# TeamBrain    picks each agent's role every turn and splits the invaders between them.
+# SmartAgent   one agent type that can attack, raid and defend; the brain says which.
 #
-# IMPORTANTE: las posiciones que da EnemyTracker son INFERENCIAS, no
-# observaciones. Solo game_state.get_agent_position(i) != None es un hecho.
+# Positions coming from EnemyTracker are INFERENCES. Only get_agent_position(i) is a fact.
 
 import json
 import os
@@ -23,82 +16,60 @@ from contest.capture_agents import CaptureAgent
 from contest.game import Directions, Actions
 
 
-##############
-# Parámetros #
-##############
 
-# Valores por defecto. tools/aprender.py los sustituye por los aprendidos.
 # --- PARAMS START ---
 PARAMS = {
-    'return_threshold': 6,     # pellets que lleva el atacante antes de volver a casa
-    'raid_threshold': 3,       # pellets que lleva el defensor en una incursión
-    'passive_turns': 10,       # turnos sin invasores para que el defensor salga a atacar
-    'scared_switch': 6,        # si nuestro defensor está asustado más turnos que esto, ataca
-    'danger_radius': 1,        # casillas alrededor de un fantasma que no pisamos
-    'ghost_alert': 3,          # distancia a la que un fantasma nos hace volver/huir
-    'avoid_pockets': 1,        # 1 = evitar callejones sin salida con fantasma cerca
-    'pocket_min_carry': 1,     # ...solo si llevamos al menos esta comida (sin comida, morir cuesta poco)
-    'pocket_safe': 1,          # 1 = solo ir a comida de un callejón si puedo cogerla y salir por la boca antes de que
-                               #     llegue ningún fantasma (visto o estimado)
-                               # 2 = igual, pero solo con fantasmas VISTOS (hechos, no estimaciones del tracker)
-                               # 3 = como 2, pero solo cuenta un fantasma si en ESTA partida lo hemos visto a
-                               #     >= roam_depth de su frontera (persigue); un "muro" quieto no paraliza
-    'roam_depth': 5,           # ...profundidad (pasos hasta su frontera) para considerar que un fantasma persigue
-    'double_defense': 0,       # 1 = el atacante vuelve a defender ante 2 invasores
-    'double_defense_carry': 0, # ...solo si entre los dos invasores llevan al menos esto
-    'double_defense_dist': 99, # ...solo si el atacante está a esta distancia de casa o menos
-    'help_carry': 20,          # el atacante ayuda a defender si UN invasor lleva esto o más
-    'scared_raid_max_carry': 99,  # asustado, el defensor solo ataca si el invasor lleva menos que esto
-    'stuck_turns': 40,         # turnos sin comer para que el atacante cambie de entrada (999 = nunca)
-    'stuck_mode': 0,           # atascado, a qué comida me comprometo: 0 = max d(guardia,f) - d(yo,f) (v4.2)
-                               # 1 = igual pero con MI distancia rodeando la zona de peligro (BFS): la comida
-                               #     detrás de un guardia que tapa la entrada deja de parecer cercana
-    'stuck_defend': 0,         # si el atacante está atascado, defiende estos turnos antes de reintentar
-    'raid_max_aggr': 1.0,      # el defensor solo incursiona si el rival invade menos de esta fracción del tiempo
-    'cut_exit': 0,             # 1 = el defensor corta la salida del invasor en vez de perseguirlo
-    'endgame_defend': 0,       # turnos finales en los que, si ganamos, defendemos (0 = nunca)
-                               #     Atrincherarse al final cuesta ataque y no frena al rival.
-    # --- Defensa v4 (playbook). Con estos valores a 0 se recupera el comportamiento v3. ---
-    'intercept': 1,            # 1 = salir al paso del invasor en su ruta de huida (en vez de perseguirlo por detrás)
-    'intercept_min_carry': 3,  # ...solo si el invasor lleva al menos esta comida
-    'intercept_slack': 0,      # ...casillas de margen: valen las que llego como mucho 'slack' pasos después que él
-    'intercept_pick': 0,       # 0 = casilla factible más cercana a la salida, 1 = la más cercana al invasor
-    'intercept_hidden': 1,     # 1 = también con invasor solo estimado (no visto)
-    'chase_dist': 2,           # a esta distancia o menos de un invasor visible, persecución directa
-    'intercept_fallback': 1,   # 1 = libro p.1: si no llego antes a ninguna casilla de su ruta, voy a la puerta más cercana a él
-    'pocket_trap': 1,          # 1 = si el invasor está en un callejón, su "salida" es la boca del callejón
-    'pocket_kill': 0,          # 1 = invasor visible en un callejón y llego a su boca antes que él: entro a por él
-    'capsule_guard': 0,        # 1 = proteger nuestra cápsula interponiéndonos entre el invasor y ella
-                               # 2 = versión del libro (p.3): también si la cápsula está más cerca de él que de mí;
-                               #     si no llego antes a su ruta, me pongo en la vecina de la cápsula de su lado
-    'capsule_radius': 6,       # ...cuando el invasor está a esta distancia de la cápsula o menos
-    'capsule_contain': 0,      # 1 = contención de la cápsula: si el invasor está en su radio y llega antes que yo,
-                               #     no le presiono; rodeo hasta quedar más cerca de ella que él (diseño nuestro)
-    'contain_dist': 3,         # ...distancia mínima al invasor mientras rodeo
-    'seal': 2,                 # 1 = sellar y apretar: si (con mi compañero defensor) llego a TODAS sus puertas antes
-                               #     o a la vez que él, me acerco sin abrir ninguna; si no se puede, como antes
-                               # 2 = además sella nuestras cápsulas (llegar ESTRICTAMENTE antes); si no puede,
-                               #     solo aprieta (sin cápsulas) cuando está a más de capsule_radius de todas
-    'seal_press': 0,           # 0 = sellando, preferir margen >= 1 y luego acercarse
-                               # 1 = con el invasor VISIBLE, acercarse manda; 2 = acercarse manda siempre
-                               #     (evita quedarse sellando sin fin a un invasor que no se mueve)
-    'seal_patience': 0,        # >0 = si sellando no me acerco a él en estos turnos seguidos, dejo de sellar hasta que
-                               #     acabe la invasión (vuelvo a v4.1). 0 = sin límite
-    'gates': 0,                # 1 = sin invasores, esperar en el punto que cubre las puertas ponderadas por comida/rival
-    'gate_enemy_w': 2.0,       # ...peso de la cercanía del rival a cada puerta
-    'zone_split': 0,           # 1 = con dos defensores, cada uno cubre las puertas más cercanas a él
-    'patrol_mode': 0,          # sin invasores: 0 = frontera frente al rival estimado más cercano (v3)
-                               # 1 = libro p.7 "no morder el amago": casilla que minimiza la peor distancia a las puertas de los dos rivales
-    'leash_mode': 1,           # incursión del defensor: 0 = libre, 1 = solo si vuelve antes que el rival, 2 = solo comida pegada a la frontera
-    'leash_margin': 4,         # modo 1: pasos de margen sobre la llegada estimada del rival a nuestra frontera
-    'leash_k': 4,              # modo 2: distancia máxima a nuestra frontera de la comida permitida
-    'leash_aggr': 0.1,         # la correa solo se aplica si el rival invade al menos esta fracción del tiempo
+    'return_threshold': 6,     # food carried before the attacker heads home
+    'raid_threshold': 3,       # food carried before the defender ends a raid
+    'passive_turns': 10,       # quiet turns before the defender goes out to raid
+    'scared_switch': 6,        # scared for longer than this: the defender attacks instead
+    'danger_radius': 1,        # cells around a ghost we refuse to step on
+    'ghost_alert': 3,          # ghost distance that makes us turn back
+    'avoid_pockets': 1,        # avoid dead ends with a ghost nearby
+    'pocket_min_carry': 1,     # ...only when carrying at least this much
+    'pocket_safe': 1,          # only enter a dead end if we can take the food and get out
+                               # before any ghost reaches its mouth; 2 = seen ghosts only,
+                               # 3 = only ghosts seen roaming deep in their own half
+    'roam_depth': 5,           # ...how deep counts as roaming, for mode 3
+    'double_defense': 0,       # both agents defend against two invaders
+    'double_defense_carry': 0,
+    'double_defense_dist': 99,
+    'help_carry': 20,          # the attacker comes back to defend against a loaded invader
+    'scared_raid_max_carry': 99,
+    'stuck_turns': 40,         # turns without progress before trying another entry
+    'stuck_mode': 0,           # 1 = measure my distance around the danger zone instead
+    'stuck_defend': 0,
+    'raid_max_aggr': 1.0,      # the defender only raids passive opponents
+    'cut_exit': 0,
+    'endgame_defend': 0,       # when ahead, defend for this many final turns (0 = never;
+                               # turtling costs attack and does not slow them down)
+    'intercept': 1,            # cut the invader off on its escape route instead of chasing it
+    'intercept_min_carry': 3,  # ...only once it carries this much
+    'intercept_slack': 0,
+    'intercept_pick': 0,
+    'intercept_hidden': 1,     # also act on an invader we only estimate
+    'chase_dist': 2,           # this close to a visible invader, chase directly
+    'intercept_fallback': 1,   # no reachable route cell: go to its nearest gate
+    'pocket_trap': 1,          # invader inside a dead end: its exit is the mouth
+    'pocket_kill': 0,
+    'capsule_guard': 0,
+    'capsule_radius': 6,
+    'capsule_contain': 0,
+    'contain_dist': 3,
+    'seal': 2,                 # close every exit at once; 2 also seals our capsules
+    'seal_press': 0,
+    'seal_patience': 0,
+    'gates': 0,
+    'gate_enemy_w': 2.0,
+    'zone_split': 0,
+    'patrol_mode': 0,
+    'leash_mode': 1,           # the defender only raids if it gets back before they arrive
+    'leash_margin': 4,         # ...steps of slack over their estimated arrival
+    'leash_k': 4,
+    'leash_aggr': 0.1,         # ...only against opponents that invade this often
 }
 # --- PARAMS END ---
 
-# Solo para entrenamiento local: tools/aprender.py prueba variantes pasando
-# los parámetros por una variable de entorno. En el torneo no existe y se
-# usan los PARAMS de arriba.
 try:
     _override = os.environ.get('PACMAN_PARAMS')
     if _override:
@@ -107,9 +78,6 @@ except Exception:
     pass
 
 
-#################
-# Team creation #
-#################
 
 def create_team(first_index, second_index, is_red,
                 first='attack', second='defend', num_training=0):
@@ -119,13 +87,10 @@ def create_team(first_index, second_index, is_red,
             SmartAgent(second_index, tracker, brain, second)]
 
 
-###########################
-# Estimación de enemigos  #
-###########################
 
 
-SONAR_NOISE = 6  # capture.py: SONAR_NOISE_RANGE = 13 -> ruido uniforme en [-6, +6]
-SIGHT_RANGE = 5  # capture.py: SIGHT_RANGE = 5 (Manhattan)
+SONAR_NOISE = 6
+SIGHT_RANGE = 5
 
 
 def manhattan(a, b):
@@ -133,16 +98,16 @@ def manhattan(a, b):
 
 
 class EnemyTracker:
-    """Distribución de probabilidad sobre la posición de cada rival.
+    """Belief over each opponent's position.
 
-    Filtro bayesiano discreto (las casillas libres del mapa son pocas, así que
-    es barato hacerlo exacto en vez de con partículas).
+    Exact discrete Bayes filter: the maze has few free cells, so an exact
+    update is cheaper than particle filtering.
     """
 
     def __init__(self):
         self.initialized = False
-        self.beliefs = {}        # enemy index -> {pos: prob}
-        self.prev_state = None   # última observación procesada (de cualquiera de los dos)
+        self.beliefs = {}
+        self.prev_state = None
 
     def initialize(self, agent, game_state):
         if self.initialized:
@@ -151,8 +116,6 @@ class EnemyTracker:
         walls = game_state.get_walls()
         self.width = walls.width
         self.cells = [(x, y) for x in range(walls.width) for y in range(walls.height) if not walls[x][y]]
-        # get_legal_neighbors incluye la propia casilla (Directions.STOP = (0, 0)):
-        # así el rival puede quedarse quieto o moverse a un vecino.
         self.neighbors = {c: list(set(Actions.get_legal_neighbors(c, walls))) for c in self.cells}
         self.enemies = agent.get_opponents(game_state)
         self.enemies_red = not agent.red
@@ -163,12 +126,12 @@ class EnemyTracker:
         self.beliefs[enemy] = {game_state.get_initial_agent_position(enemy): 1.0}
 
     def on_enemy_side(self, pos):
-        """True si pos está en la mitad propia del rival (donde es fantasma)."""
+        """True if pos is on the opponent's own half, where it is a ghost."""
         is_red_half = pos[0] < self.width // 2
         return is_red_half == self.enemies_red
 
     def elapse_time(self, enemy):
-        """El rival ha hecho un movimiento: la probabilidad se reparte a vecinos."""
+        """The opponent moved: spread its belief over the neighbouring cells."""
         new = {}
         for pos, p in self.beliefs[enemy].items():
             nbrs = self.neighbors[pos]
@@ -178,7 +141,7 @@ class EnemyTracker:
         self.beliefs[enemy] = new
 
     def observe(self, agent, game_state):
-        """Incorpora todo lo que sabemos en este turno."""
+        """Fold in everything we learn this turn."""
         my_pos = game_state.get_agent_position(agent.index)
         team_positions = [game_state.get_agent_position(i) for i in agent.get_team(game_state)]
         distances = game_state.get_agent_distances()
@@ -197,16 +160,10 @@ class EnemyTracker:
             st = game_state.get_agent_state(e)
             pos = st.get_position()
 
-            # 1) Observación exacta: hecho, no inferencia.
             if pos is not None:
                 self.beliefs[e] = {pos: 1.0}
                 continue
 
-            # 2) ¿Ha muerto? Llevaba comida y ahora 0 sin haber depositado,
-            #    o lo veíamos muy cerca de uno de los nuestros y ha desaparecido.
-            #    Entre dos observaciones el rival se mueve como mucho 1 casilla
-            #    y nuestro agente otra, así que si estaba a <= 3 seguiría a <= 5
-            #    (visible). Si no lo vemos, es que ha respawneado.
             if prev is not None:
                 pst = prev.get_agent_state(e)
                 died = (pst.num_carrying > 0 and st.num_carrying == 0
@@ -218,7 +175,6 @@ class EnemyTracker:
                     self.reset_to_start(e, game_state)
                     continue
 
-            # 3) Comida nuestra que desaparece -> sabemos dónde estaba un invasor.
             if eaten_food and st.is_pacman:
                 candidates = [f for f in eaten_food if self.beliefs[e].get(f, 0) > 0] or list(eaten_food)
                 if len(candidates) == 1 or len(self.enemies) == 1:
@@ -226,20 +182,17 @@ class EnemyTracker:
                     eaten_food.discard(candidates[0])
                     continue
 
-            # 4) Filtro bayesiano: sonar + mitad del mapa + "no lo vemos".
             new = {}
             noisy = distances[e] if distances is not None else None
             for p, prob in self.beliefs[e].items():
                 if st.is_pacman == self.on_enemy_side(p):
-                    continue  # is_pacman nos dice en qué mitad está
+                    continue
                 if any(manhattan(p, t) <= SIGHT_RANGE for t in team_positions):
-                    continue  # si estuviera ahí lo veríamos
+                    continue
                 if noisy is not None and abs(manhattan(my_pos, p) - noisy) > SONAR_NOISE:
                     continue
                 new[p] = prob
             if not new:
-                # Inconsistencia (p.ej. respawn no detectado): reiniciamos con
-                # todas las casillas compatibles con la evidencia actual.
                 for p in self.cells:
                     if st.is_pacman == self.on_enemy_side(p):
                         continue
@@ -262,28 +215,27 @@ class EnemyTracker:
         return max(b.items(), key=lambda kv: kv[1])[0]
 
 
-##########################################
-# Coordinación: roles dinámicos del equipo #
-##########################################
 
-ROLE_ATTACK = 'attack'   # atacante principal: come comida y vuelve con return_threshold
-ROLE_RAID = 'raid'       # incursión corta: ataca pero vuelve con raid_threshold
-ROLE_RETURN = 'return'   # volver a casa ya a depositar lo que llevamos
-ROLE_DEFEND = 'defend'   # proteger nuestro lado
+ROLE_ATTACK = 'attack'
+ROLE_RAID = 'raid'
+ROLE_RETURN = 'return'
+ROLE_DEFEND = 'defend'
 
 
 class TeamBrain:
-    """Decide el rol de cada agente en cada turno a partir de lo que vemos
-    del rival. Todo lo que usa para decidir son HECHOS de la observación
-    (is_pacman, num_carrying, scared_timer, marcador, tiempo); las posiciones
-    estimadas solo se usan dentro de cada rol para moverse."""
+    """Assigns a role to each agent every turn.
+
+    Every input it decides on is an observed FACT (is_pacman, num_carrying,
+    scared_timer, score, time left). Estimated positions are only used inside
+    a role, to move.
+    """
 
     def __init__(self, tracker):
         self.tracker = tracker
-        self.last_invasion = None   # timeleft de la última vez que algún rival era Pacman
-        self.roles = {}             # índice de agente -> rol en su último turno
-        self.invasion_history = deque(maxlen=200)  # ¿había invasor? en los últimos turnos (perfil del rival)
-        self.roam = {}              # rival -> máxima distancia a su frontera a la que lo hemos VISTO como fantasma
+        self.last_invasion = None
+        self.roles = {}
+        self.invasion_history = deque(maxlen=200)
+        self.roam = {}
 
     def update(self, agent, game_state):
         tl = game_state.data.timeleft
@@ -298,12 +250,12 @@ class TeamBrain:
             pos = st.get_position()
             if pos is not None and not st.is_pacman:
                 pos = (int(pos[0]), int(pos[1]))
-                d = agent.gate_dist.get(pos, 0)   # pasos hasta nuestra frontera ~ profundidad en su campo
+                d = agent.gate_dist.get(pos, 0)
                 if d > self.roam.get(e, 0):
                     self.roam[e] = d
 
     def aggressiveness(self):
-        """Fracción de los últimos turnos en que el rival tenía algún invasor."""
+        """Fraction of recent turns in which the opponent had an invader."""
         if not self.invasion_history:
             return 0.0
         return sum(self.invasion_history) / len(self.invasion_history)
@@ -318,8 +270,6 @@ class TeamBrain:
             if endgame_lead:
                 return ROLE_RETURN if me.num_carrying > 0 else ROLE_DEFEND
             if PARAMS['double_defense'] and len(invaders) >= 2:
-                # Dos invasores: un solo defensor no basta. Solo vamos si
-                # traen bastante comida y si no estamos demasiado lejos.
                 carried = sum(game_state.get_agent_state(e).num_carrying for e in invaders)
                 my_pos = me.get_position()
                 d_home = min(agent.dist(my_pos, h) for h in agent.home_cells)
@@ -328,37 +278,27 @@ class TeamBrain:
             tl = game_state.data.timeleft
             if PARAMS['stuck_defend'] > 0 and me.num_carrying == 0 and not me.is_pacman \
                     and (agent.last_progress - tl) // 4 >= PARAMS['stuck_turns']:
-                # Llevamos mucho sin poder entrar: ayudamos a defender un rato
-                # y luego lo volvemos a intentar.
                 agent.stuck_defend_until = tl - 4 * PARAMS['stuck_defend']
-                # El reloj de "atascado" vuelve a empezar cuando acabe la defensa.
                 agent.last_progress = agent.stuck_defend_until
             if agent.stuck_defend_until is not None and tl > agent.stuck_defend_until:
                 return ROLE_DEFEND
             if any(game_state.get_agent_state(e).num_carrying >= PARAMS['help_carry'] for e in invaders):
-                # Un invasor lleva muchísima comida: entre los dos lo cazamos.
                 return ROLE_RETURN if me.num_carrying > 0 else ROLE_DEFEND
             return ROLE_ATTACK
 
-        # Agente defensor
         if endgame_lead:
             return ROLE_RETURN if me.num_carrying > 0 else ROLE_DEFEND
         if invaders:
             max_carry = max(game_state.get_agent_state(e).num_carrying for e in invaders)
             if me.scared_timer > PARAMS['scared_switch'] and max_carry < PARAMS['scared_raid_max_carry']:
-                # Asustado no puede comerse a nadie: mejor ser útil atacando.
                 return ROLE_RAID
             return ROLE_RETURN if me.num_carrying > 0 else ROLE_DEFEND
         passive_moves = (self.last_invasion - game_state.data.timeleft) // 4
         if passive_moves >= PARAMS['passive_turns'] and self.aggressiveness() < PARAMS['raid_max_aggr']:
-            # El rival lleva tiempo sin atacar: salimos los dos a por comida.
             return ROLE_RAID
         return ROLE_RETURN if me.num_carrying > 0 else ROLE_DEFEND
 
 
-##############
-# Base agent #
-##############
 
 class SmartAgent(CaptureAgent):
 
@@ -368,21 +308,20 @@ class SmartAgent(CaptureAgent):
         self.brain = brain
         self.preferred = preferred
         self.start = None
-        self.last_progress = None   # timeleft de la última vez que comimos o depositamos
+        self.last_progress = None
         self.prev_food_count = None
-        self.commit_target = None   # comida elegida para entrar por otro sitio si estamos atascados
+        self.commit_target = None
         self.commit_until = None
-        self.stuck_defend_until = None  # timeleft hasta el que el atacante atascado defiende
-        self.contain_cap = None     # cápsula que estamos conteniendo (histéresis de capsule_contain)
-        self.seal_best = None       # menor distancia al invasor conseguida sellando (seal_patience)
-        self.seal_stall = 0         # turnos seguidos sellando sin mejorar esa distancia
+        self.stuck_defend_until = None
+        self.contain_cap = None
+        self.seal_best = None
+        self.seal_stall = 0
 
     def register_initial_state(self, game_state):
-        CaptureAgent.register_initial_state(self, game_state)  # precalcula distancias del laberinto
+        CaptureAgent.register_initial_state(self, game_state)
         self.start = game_state.get_agent_position(self.index)
         self.walls = game_state.get_walls()
         w = self.walls.width
-        # Columna de nuestro lado pegada a la frontera.
         home_x = w // 2 - 1 if self.red else w // 2
         self.home_cells = [(home_x, y) for y in range(self.walls.height) if not self.walls[home_x][y]]
         self.tracker.initialize(self, game_state)
@@ -391,18 +330,15 @@ class SmartAgent(CaptureAgent):
         self.precompute_defense()
 
     def precompute_defense(self):
-        """Estructuras de la defensa v4 (se calculan una vez, en los 15 s de arranque)."""
+        """Defensive structures, built once during the 15 s start-up allowance."""
         cells = self.tracker.cells
         self.home_set = {c for c in cells if self.is_home_side(c)}
-        # Puertas: casillas pegadas a la frontera que de verdad comunican con el otro campo.
         cross = 1 if self.red else -1
         self.gates = [h for h in self.home_cells
                       if 0 <= h[0] + cross < self.walls.width and not self.walls[h[0] + cross][h[1]]]
         if not self.gates:
             self.gates = list(self.home_cells)
-        # Distancia de cada casilla a su puerta más cercana (para estimar cuándo llega un rival).
         self.gate_dist = {c: min(self.dist(c, g) for g in self.gates) for c in cells}
-        # Boca de cada callejón: la única casilla fuera del callejón pegada a él.
         self.pocket_mouth = {}
         seen = set()
         for c0 in self.pockets:
@@ -426,18 +362,16 @@ class SmartAgent(CaptureAgent):
                 m = next(iter(mouths))
                 for c in comp:
                     self.pocket_mouth[c] = m
-        # Casillas donde puede esperar un defensor: nuestro campo, cerca de la frontera, fuera de callejones.
         self.wait_cells = [c for c in self.home_set if self.gate_dist[c] <= 5 and c not in self.pockets] \
             or list(self.gates)
         self.post = None
         self.post_cost = None
 
     def compute_pockets(self):
-        """Casillas de callejones sin salida: se obtienen podando hojas
-        (casillas con un solo vecino) repetidamente. Lo que queda son los
-        ciclos del laberinto; lo podado son los callejones."""
+        """Dead-end cells, found by repeatedly pruning leaves (cells with a single
+        neighbour). What survives are the maze cycles; what is pruned are the dead ends.
+        """
         cells = self.tracker.cells
-        # Ojo: get_legal_neighbors incluye la propia casilla (STOP); la quitamos.
         nbrs = {c: [n for n in Actions.get_legal_neighbors(c, self.walls) if n != c] for c in cells}
         degree = {c: len(nbrs[c]) for c in cells}
         queue = deque(c for c in cells if degree[c] <= 1)
@@ -454,13 +388,12 @@ class SmartAgent(CaptureAgent):
                         queue.append(n)
         return pockets
 
-    # ---------- utilidades ----------
 
     def is_home_side(self, pos):
         return (pos[0] < self.walls.width // 2) == self.red
 
     def moves_left(self, game_state):
-        return game_state.data.timeleft // 4  # timeleft cuenta movimientos de los 4 agentes
+        return game_state.data.timeleft // 4
 
     def dist(self, a, b):
         return self.get_maze_distance(a, b)
@@ -477,8 +410,9 @@ class SmartAgent(CaptureAgent):
         return out
 
     def bfs_first_action(self, game_state, targets, blocked=frozenset()):
-        """Primer paso del camino más corto hacia el objetivo alcanzable más
-        cercano, sin pisar casillas bloqueadas. None si no hay camino."""
+        """First step of the shortest path to the nearest reachable goal, avoiding
+        blocked cells. None if there is no path.
+        """
         start = game_state.get_agent_position(self.index)
         targets = set(targets) - set(blocked)
         if not targets:
@@ -507,7 +441,7 @@ class SmartAgent(CaptureAgent):
         return None
 
     def flee_action(self, game_state, threats):
-        """Acción que maximiza la distancia al peligro más cercano."""
+        """The action that maximises the distance to the nearest threat."""
         my_pos = game_state.get_agent_position(self.index)
         best, best_val = None, -1
         for a in game_state.get_legal_actions(self.index):
@@ -515,13 +449,13 @@ class SmartAgent(CaptureAgent):
             nxt = (int(nxt[0]), int(nxt[1]))
             d = min(self.dist(nxt, t) for t in threats)
             if nxt in self.pockets and my_pos not in self.pockets:
-                d -= 0.5  # a igualdad, no huir hacia un callejón
+                d -= 0.5
             if d > best_val:
                 best, best_val = a, d
         return best
 
     def bfs_dist(self, start, blocked):
-        """Distancias desde start sin pisar 'blocked' (start siempre cuenta)."""
+        """Distances from start without stepping on 'blocked' (start always counts)."""
         dist = {start: 0}
         frontier = deque([start])
         while frontier:
@@ -533,7 +467,7 @@ class SmartAgent(CaptureAgent):
         return dist
 
     def danger_zone(self, positions, radius=1):
-        """Casillas a distancia <= radius de alguna posición."""
+        """Cells within radius of any of the given positions."""
         zone = set()
         for p in positions:
             frontier, seen = [p], {p}
@@ -548,37 +482,37 @@ class SmartAgent(CaptureAgent):
             zone |= seen
         return zone
 
-    # ---------- defensa v4: utilidades ----------
 
     def step_toward(self, game_state, cell, blocked=None):
-        """Un paso hacia 'cell' por nuestro lado (STOP si ya estamos). None si no hay camino."""
+        """One step toward 'cell' on our own side (STOP if already there). None if no path."""
         my_pos = game_state.get_agent_position(self.index)
         if my_pos == cell:
             return Directions.STOP
         return self.bfs_first_action(game_state, [cell], self.enemy_side if blocked is None else blocked)
 
     def route_cell(self, my_pos, ipos, goal, slack, pick, min_goal_dist=0):
-        """Casilla de la ruta ipos -> goal (camino más corto del invasor) a la que
-        llego antes que él (my_d <= inv_d + slack). None si no llego a ninguna.
-        pick 0: la más cercana a goal (cierra la salida); pick 1: la más cercana al invasor.
-        min_goal_dist: descarta casillas a menos de esa distancia de goal."""
+        """A cell on the invader's shortest route ipos -> goal that we reach no later than
+        it does (my_d <= inv_d + slack). None if there is none.
+        pick 0: closest to goal (seals the exit); pick 1: closest to the invader.
+        min_goal_dist: skip cells nearer than that to goal.
+        """
         total = self.dist(ipos, goal)
         best, best_key = None, None
         for c in self.home_set:
             di = self.dist(ipos, c)
             dg = self.dist(c, goal)
             if di + dg != total or dg < min_goal_dist:
-                continue  # no está en el camino más corto del invasor (o es la propia meta)
+                continue
             dm = self.dist(my_pos, c)
             if dm > di + slack:
-                continue  # él llega antes que yo
+                continue
             key = (self.dist(c, goal), dm) if pick == 0 else (di, dm)
             if best_key is None or key < best_key:
                 best, best_key = c, key
         return best
 
     def invader_exit(self, ipos):
-        """Por dónde saldrá el invasor: la boca de su callejón o, si no, su puerta más cercana."""
+        """Where the invader will leave: the mouth of its dead end, else its nearest gate."""
         if PARAMS['pocket_trap'] and ipos in self.pocket_mouth:
             return self.pocket_mouth[ipos]
         return min(self.gates, key=lambda g: self.dist(ipos, g))
@@ -588,15 +522,13 @@ class SmartAgent(CaptureAgent):
         cell = self.route_cell(my_pos, ipos, goal, PARAMS['intercept_slack'], PARAMS['intercept_pick'])
         if cell is None:
             if PARAMS['intercept_fallback']:
-                # Libro p.1: no llego antes a ninguna casilla de su ruta -> me pongo en la casilla
-                # de frontera (puerta) más cercana a él y le cierro la salida.
                 gate = min(self.gates, key=lambda g: self.dist(ipos, g))
                 return self.step_toward(game_state, gate)
             return None
         return self.step_toward(game_state, cell)
 
     def capsule_guard_action(self, game_state, my_pos, invaders):
-        """Si un invasor se acerca a nuestra cápsula, nos ponemos en su camino hacia ella."""
+        """Put ourselves between an approaching invader and our capsule."""
         caps = self.get_capsules_you_are_defending(game_state)
         mode = PARAMS['capsule_guard']
         best = None
@@ -614,12 +546,8 @@ class SmartAgent(CaptureAgent):
             if cell is None:
                 return None
             return self.step_toward(game_state, cell)
-        # Modo 2 (libro p.3). Nunca nos quedamos SOBRE la cápsula: en apply_action el pacman
-        # se la come (consume) antes de check_death, así que nos asusta y nos come él.
         cell = self.route_cell(my_pos, ipos, cap, PARAMS['intercept_slack'], 0, min_goal_dist=1)
         if cell is None:
-            # Él está más cerca (desigualdad triangular: ninguna casilla de su ruta es mía).
-            # Vamos a la vecina de la cápsula por la que llegaría él, para estar en medio cuanto antes.
             nbrs = [n for n in Actions.get_legal_neighbors(cap, self.walls) if n != cap and n in self.home_set]
             if not nbrs:
                 return None
@@ -629,16 +557,19 @@ class SmartAgent(CaptureAgent):
         return self.step_toward(game_state, cell)
 
     def seal_action(self, game_state, my_pos, ipos, mate_pos, caps=(), visible=False):
-        """Sellar y apretar. Extiende el punto 1 del libro ("le cierras la salida") a TODAS sus
-        salidas, con la idea de región de dominancia de pursuit-evasion. Margen de una casilla n:
-        min sobre nuestras puertas g de d(él, g) - d(nosotros, g), donde "nosotros" es el mejor de
-        n y mi compañero defensor. Con margen >= 0 no puede salir por ninguna puerta: si él llega
-        a la puerta a la vez que yo, me lo como antes de que cruce (check_death tras cada
-        movimiento; un fantasma no asustado se come al pacman). Entre mis movimientos con margen
-        >= 0 prefiero los de margen >= 1 (aguanta su siguiente paso) y, a igualdad, el que más me
-        acerca a él. None si ningún movimiento sella. ipos puede ser una ESTIMACIÓN.
-        caps: cápsulas que también hay que sellar. Ahí el empate NO vale: el pacman se come la
-        cápsula (consume) antes de check_death, así que hay que llegar estrictamente antes."""
+        """Seal and squeeze: close every exit at once instead of just one.
+
+        The margin of a candidate cell n is, over all our border gates g,
+        min d(invader, g) - d(us, g), where 'us' is the better of n and our
+        defending team-mate. A margin >= 0 means the invader cannot leave through
+        any gate: arriving at a gate together is enough, because deaths are checked
+        after every move and a non-scared ghost eats the pacman. Among the moves
+        that seal we prefer margin >= 1 (it survives the invader's next step) and
+        then the one that closes in. None if no move seals. ipos may be an ESTIMATE.
+        caps: capsules to seal too. There a tie is not enough, because the pacman
+        eats the capsule before the collision is checked, so we must arrive strictly
+        first.
+        """
         gates = list(self.gates) + list(caps)
         strict = [0] * len(self.gates) + [1] * len(caps)
         d_inv = [self.dist(ipos, g) - strict[k] for k, g in enumerate(gates)]
@@ -670,16 +601,15 @@ class SmartAgent(CaptureAgent):
         return best
 
     def capsule_contain_action(self, game_state, my_pos, ipos, can_eat):
-        """Contención de la cápsula. Diseño nuestro (HIPÓTESIS), inspirado en el juego de "guardar un
-        objetivo" (Isaacs): la cápsula solo está a salvo si queda en MI región de dominancia, es decir,
-        si llego a su ruta hacia ella antes que él. Si él gana la carrera no le presionamos: rodeamos,
-        porque acosarle solo le empuja a cogerla.
-        ipos puede ser una ESTIMACIÓN del tracker. Devuelve None si no hay cápsula en juego."""
+        """Keep the capsule inside our dominance region: it is only safe if we reach
+        the invader's route to it first. If the invader wins that race we do not
+        press it, we go around, because harassing it only pushes it onto the capsule.
+        ipos may be an ESTIMATE. None if no capsule is in play.
+        """
         caps = self.get_capsules_you_are_defending(game_state)
         if not caps:
             self.contain_cap = None
             return None
-        # Histéresis: entramos a capsule_radius y salimos a capsule_radius + 2 (evita oscilar).
         radius = PARAMS['capsule_radius'] + (2 if self.contain_cap is not None else 0)
         cap = min(caps, key=lambda c: self.dist(ipos, c))
         d_inv = self.dist(ipos, cap)
@@ -688,14 +618,10 @@ class SmartAgent(CaptureAgent):
             return None
         self.contain_cap = cap
         if can_eat:
-            return None  # puedo comérmelo en este movimiento: lo hace la persecución normal
-        # 1) Si llego antes que él a alguna casilla de su ruta a la cápsula (sin pisar la cápsula:
-        #    consume va antes que check_death), me pongo ahí: le mantengo "delante".
+            return None
         cell = self.route_cell(my_pos, ipos, cap, 0, 0, min_goal_dist=1)
         if cell is not None:
             return self.step_toward(game_state, cell)
-        # 2) Él gana la carrera: rodeo sin acercarme a menos de contain_dist hasta una casilla
-        #    que esté más cerca de la cápsula que él.
         k = PARAMS['contain_dist']
         near = self.danger_zone([ipos], k - 1)
         if my_pos not in near:
@@ -704,7 +630,6 @@ class SmartAgent(CaptureAgent):
             if act is not None:
                 return act
             return Directions.STOP
-        # Demasiado cerca: me separo sin cruzar al campo rival.
         best, best_d = Directions.STOP, self.dist(my_pos, ipos)
         for a in game_state.get_legal_actions(self.index):
             nxt = Actions.get_successor(my_pos, a)
@@ -717,8 +642,9 @@ class SmartAgent(CaptureAgent):
         return best
 
     def rival_eta(self, game_state):
-        """Pasos que tardaría en llegar a nuestra frontera el primer rival que aún es fantasma:
-        cuantil bajo (pesimista) de su creencia. Es una INFERENCIA, no un hecho."""
+        """Steps the first still-ghost opponent would need to reach our border: a low
+        (pessimistic) quantile of its belief. An INFERENCE, not a fact.
+        """
         eta = 999
         for e in self.get_opponents(game_state):
             if game_state.get_agent_state(e).is_pacman:
@@ -736,7 +662,7 @@ class SmartAgent(CaptureAgent):
         return eta
 
     def leash_filter(self, game_state, food, my_pos):
-        """Comida que puede coger el defensor en una incursión sin quedar lejos de casa."""
+        """Food the defender may take on a raid without ending up far from home."""
         mode = PARAMS['leash_mode']
         if mode == 1:
             limit = self.rival_eta(game_state) + PARAMS['leash_margin']
@@ -746,8 +672,9 @@ class SmartAgent(CaptureAgent):
         return food
 
     def gate_post(self, game_state, my_pos, mate_pos):
-        """Casilla de espera que minimiza la distancia ponderada a las puertas.
-        Peso de una puerta = comida/cápsulas cerca de ella x cercanía estimada del rival."""
+        """Waiting cell minimising the weighted distance to the gates. A gate's weight is
+        the food and capsules near it times the opponent's estimated closeness.
+        """
         food = self.get_food_you_are_defending(game_state).as_list() + \
             list(self.get_capsules_you_are_defending(game_state))
         enemies = [e for e in self.get_opponents(game_state)
@@ -765,14 +692,13 @@ class SmartAgent(CaptureAgent):
                 enemy_w = 1.0
             w = food_w * enemy_w
             if PARAMS['zone_split'] and mate_pos is not None and self.dist(mate_pos, g) < self.dist(my_pos, g):
-                w *= 0.25  # esa puerta la cubre mejor mi compañero
+                w *= 0.25
             weights[g] = w
         best, best_cost = None, None
         for c in self.wait_cells:
             cost = sum(w * self.dist(c, g) for g, w in weights.items())
             if best_cost is None or cost < best_cost:
                 best, best_cost = c, cost
-        # Histéresis: no cambiamos de puesto por mejoras mínimas (evita oscilar).
         if self.post is not None and self.post_cost is not None:
             old = sum(w * self.dist(self.post, g) for g, w in weights.items())
             if old <= best_cost * 1.05 + 0.5:
@@ -780,7 +706,6 @@ class SmartAgent(CaptureAgent):
         self.post, self.post_cost = best, best_cost
         return best
 
-    # ---------- bucle principal ----------
 
     def update_progress(self, game_state):
         st = game_state.get_agent_state(self.index)
@@ -810,18 +735,17 @@ class SmartAgent(CaptureAgent):
         legal = game_state.get_legal_actions(self.index)
         if action not in legal:
             action = Directions.STOP if Directions.STOP in legal else legal[0]
-        # El rival que juega justo después de nosotros mueve antes de nuestro
-        # compañero: avanzamos su creencia un paso.
         nxt_enemy = (self.index + 1) % game_state.get_num_agents()
         if nxt_enemy in self.tracker.beliefs:
             self.tracker.elapse_time(nxt_enemy)
         return action
 
-    # ---------- ataque ----------
 
     def pocket_threats(self, game_state, seen_ghosts):
-        """Fantasmas rivales que pueden comernos: los vistos (ya filtrados por susto) y, para los que no
-        vemos, la posición más probable del tracker (INFERENCIA) si no están asustados."""
+        """Opposing ghosts that could eat us: the ones we see (already filtered by
+        scared_timer) plus, for the hidden ones, the tracker's most likely cell
+        (an INFERENCE) when they are not scared.
+        """
         threats = list(seen_ghosts)
         for e in self.get_opponents(game_state):
             st = game_state.get_agent_state(e)
@@ -833,8 +757,10 @@ class SmartAgent(CaptureAgent):
         return threats
 
     def pocket_food_safe(self, my_pos, f, threats):
-        """Comida f de un callejón: segura si d(yo, f) + d(f, boca) < d(fantasma, boca) para todos.
-        En un pasillo de 1 casilla no se puede cruzar a un fantasma: si llega antes a la boca, morimos."""
+        """Food f inside a dead end is safe if d(me, f) + d(f, mouth) < d(ghost, mouth)
+        for every threat. In a one-cell corridor you cannot slip past a ghost: if it
+        reaches the mouth first, we die.
+        """
         m = self.pocket_mouth.get(f)
         if m is None:
             return True
@@ -850,12 +776,10 @@ class SmartAgent(CaptureAgent):
         dist_home = min(self.dist(my_pos, h) for h in self.home_cells)
         moves_left = self.moves_left(game_state)
 
-        # Fantasmas rivales peligrosos (vistos, no asustados o casi sin susto).
         ghosts = [st.get_position() for _, st in self.visible_enemies(game_state)
                   if not st.is_pacman and st.scared_timer <= 2]
         near_ghosts = [g for g in ghosts if self.dist(my_pos, g) <= PARAMS['ghost_alert']]
 
-        # Oportunista: si estamos en casa y un invasor visible está cerca, a por él.
         if not my_state.is_pacman and my_state.scared_timer == 0:
             for _, st in self.visible_enemies(game_state):
                 if st.is_pacman and self.dist(my_pos, st.get_position()) <= 3:
@@ -869,8 +793,6 @@ class SmartAgent(CaptureAgent):
                 and carrying >= PARAMS['pocket_min_carry']:
             blocked = blocked | self.pockets
 
-        # Correa (playbook, punto 5): el defensor que incursiona solo coge comida
-        # si puede estar de vuelta antes de que el rival llegue a nuestra frontera.
         leash_idle = False
         invaded_now = any(game_state.get_agent_state(e).is_pacman for e in self.get_opponents(game_state))
         if leash and PARAMS['leash_mode'] and not invaded_now and self.brain.aggressiveness() >= PARAMS['leash_aggr']:
@@ -897,7 +819,7 @@ class SmartAgent(CaptureAgent):
                 safe_ok = lambda f: self.pocket_food_safe(my_pos, f, threats)
                 if safe_food:
                     food_unfiltered = food_t
-                    food_t = safe_food   # si no queda ninguna segura, como en v4.2 (no nos paralizamos)
+                    food_t = safe_food
 
         go_home = (
             force_home
@@ -911,7 +833,6 @@ class SmartAgent(CaptureAgent):
         if go_home:
             if carrying == 0 and not my_state.is_pacman and force_home:
                 return Directions.STOP
-            # Con fantasma cerca, una cápsula más cercana que casa nos salva.
             if near_ghosts and capsules:
                 cap = min(capsules, key=lambda c: self.dist(my_pos, c))
                 if self.dist(my_pos, cap) < dist_home:
@@ -927,8 +848,6 @@ class SmartAgent(CaptureAgent):
             if act is not None:
                 return act
 
-        # Atascado (p.ej. un fantasma vigila la entrada y oscilamos): elegimos
-        # una comida lejos de los fantasmas y nos comprometemos con ella.
         stuck_moves = (self.last_progress - game_state.data.timeleft) // 4
         if carrying == 0 and stuck_moves >= PARAMS['stuck_turns']:
             tl = game_state.data.timeleft
@@ -943,7 +862,6 @@ class SmartAgent(CaptureAgent):
                 if safe_ok is not None:
                     cand = [f for f in food if safe_ok(f)] or food
                 if guards and cand and PARAMS['stuck_mode'] == 1:
-                    # Mi distancia rodeando la zona de peligro; comida inalcanzable así queda fuera.
                     dmine = self.bfs_dist(my_pos, danger)
                     reach = [f for f in cand if f in dmine]
                     if reach:
@@ -959,8 +877,6 @@ class SmartAgent(CaptureAgent):
                 if act is not None:
                     return act
 
-        # Si el compañero también ataca, repartimos la comida: cada uno va a
-        # por la que le queda más cerca a él que al compañero.
         targets = food_t
         mate = self.teammate(game_state)
         if self.brain.roles.get(mate) in (ROLE_ATTACK, ROLE_RAID):
@@ -974,10 +890,8 @@ class SmartAgent(CaptureAgent):
         if act is None and targets is not food_t:
             act = self.bfs_first_action(game_state, food_t + capsules, blocked)
         if act is None and blocked is not danger:
-            # Sin camino evitando callejones: probamos solo evitando al fantasma.
             act = self.bfs_first_action(game_state, food_t + capsules, danger)
         if act is None and food_unfiltered is not None:
-            # Ninguna comida segura es alcanzable: como en v4.2, antes que quedarnos parados.
             act = self.bfs_first_action(game_state, food_unfiltered + capsules, blocked) \
                 or self.bfs_first_action(game_state, food_unfiltered + capsules, danger)
         if act is not None:
@@ -986,19 +900,17 @@ class SmartAgent(CaptureAgent):
             return self.flee_action(game_state, near_ghosts)
         return self.bfs_first_action(game_state, self.home_cells) or Directions.STOP
 
-    # ---------- defensa ----------
 
     def defend(self, game_state):
         my_state = game_state.get_agent_state(self.index)
         my_pos = my_state.get_position()
 
-        # Si estamos en campo rival (p.ej. veníamos de atacar), volver primero.
         if my_state.is_pacman:
             act = self.bfs_first_action(game_state, self.home_cells)
             if act is not None:
                 return act
 
-        invaders = []  # (pos, carrying, observed?)
+        invaders = []
         for i in self.get_opponents(game_state):
             st = game_state.get_agent_state(i)
             if not st.is_pacman:
@@ -1021,7 +933,6 @@ class SmartAgent(CaptureAgent):
             key = lambda pos, inv: (not inv[2], self.dist(pos, inv[0]) - 2 * inv[1])
 
             if mate_defends and len(invaders) >= 2:
-                # Dos defensores, dos invasores: reparto que minimiza la distancia total.
                 a, b = invaders[0], invaders[1]
                 cost_ab = self.dist(my_pos, a[0]) + self.dist(mate_pos, b[0])
                 cost_ba = self.dist(my_pos, b[0]) + self.dist(mate_pos, a[0])
@@ -1042,7 +953,6 @@ class SmartAgent(CaptureAgent):
             give_up = PARAMS['seal_patience'] and self.seal_stall >= PARAMS['seal_patience']
             if PARAMS['seal'] and my_state.scared_timer == 0 and not give_up \
                     and not (target[2] and self.dist(my_pos, tpos) <= 1):
-                # (Si está a 1 y lo vemos, la persecución directa de abajo se lo come.)
                 mst = game_state.get_agent_state(mate)
                 seal_mate = mate_pos if (mate_defends and len(invaders) == 1 and not mst.is_pacman
                                          and mst.scared_timer == 0) else None
@@ -1060,9 +970,6 @@ class SmartAgent(CaptureAgent):
 
             if PARAMS['pocket_kill'] and my_state.scared_timer == 0 and target[2] and not mate_closer \
                     and tpos in self.pockets:
-                # Callejón de 1 casilla de ancho: si llego a la boca antes de que él pueda salir,
-                # no puede cruzarse conmigo (check_death se evalúa tras cada movimiento). Al coincidir
-                # en una casilla, un fantasma no asustado se come al pacman, se mueva quien se mueva.
                 mouth = self.pocket_mouth.get(tpos)
                 if mouth is not None and self.dist(my_pos, mouth) <= self.dist(tpos, mouth):
                     act = self.bfs_first_action(game_state, [tpos], self.enemy_side)
@@ -1070,14 +977,9 @@ class SmartAgent(CaptureAgent):
                         return act
 
             if my_state.scared_timer == 0 and (PARAMS['capsule_guard'] or PARAMS['intercept']):
-                # Con dos defensores y un invasor, el más cercano lo persigue directamente
-                # y el otro se interpone (cápsula o ruta de huida).
                 i_cut = mate_closer or not (mate_defends and len(invaders) == 1)
                 close = target[2] and self.dist(my_pos, tpos) <= PARAMS['chase_dist']
                 if PARAMS['capsule_guard'] == 2 and i_cut and close and self.dist(my_pos, tpos) > 1:
-                    # Libro p.3: con la cápsula en juego, ponerse en medio tiene prioridad sobre
-                    # perseguirle (salvo que pueda comérmelo en este movimiento): un invasor acosado
-                    # usa la cápsula para escapar.
                     act = self.capsule_guard_action(game_state, my_pos, invaders)
                     if act is not None:
                         return act
@@ -1094,9 +996,6 @@ class SmartAgent(CaptureAgent):
 
             if mate_defends and len(invaders) == 1 and self.dist(mate_pos, tpos) < self.dist(my_pos, tpos) \
                     and self.dist(my_pos, tpos) > 3:
-                # El compañero lo persigue; yo me adelanto. Si llego antes que él
-                # a la comida que tiene más cerca, le espero ahí; si no, le
-                # corto la huida en la frontera.
                 our_food = self.get_food_you_are_defending(game_state).as_list()
                 ahead = [f for f in our_food if self.dist(my_pos, f) < self.dist(tpos, f)]
                 if ahead:
@@ -1110,8 +1009,6 @@ class SmartAgent(CaptureAgent):
                     return act
 
             if PARAMS['cut_exit'] and target[2] and target[1] > 0 and self.dist(my_pos, tpos) > 2:
-                # Invasor visible con comida: para puntuar tiene que cruzar la
-                # frontera. Vamos a la salida más cercana a él si llegamos antes.
                 exits = [h for h in self.home_cells if self.dist(my_pos, h) < self.dist(tpos, h)]
                 if exits:
                     escape = min(exits, key=lambda h: self.dist(h, tpos))
@@ -1121,7 +1018,6 @@ class SmartAgent(CaptureAgent):
                             return act
 
             if my_state.scared_timer > 0 and target[2]:
-                # Asustados: seguirle de cerca sin dejar que nos coma.
                 if self.dist(my_pos, tpos) <= 2:
                     return self.flee_action(game_state, [tpos])
                 blocked = self.enemy_side | self.danger_zone([tpos], 1)
@@ -1139,13 +1035,9 @@ class SmartAgent(CaptureAgent):
             if act is not None:
                 return act
 
-        # Sin invasores: patrullar la frontera cerca de donde estimamos al rival.
         guesses = [self.tracker.most_likely(i) for i in self.get_opponents(game_state)]
         guesses = [g for g in guesses if g is not None]
         if guesses and PARAMS['patrol_mode'] == 1:
-            # Libro p.7: si los rivales están estimados frente a puertas distintas, no irse a un
-            # extremo. Casilla de frontera que minimiza la PEOR distancia a sus puertas; a igualdad,
-            # la más cercana a la puerta más amenazada.
             their_gates = list({min(self.gates, key=lambda gt: self.dist(g, gt)) for g in guesses})
             first = min(their_gates, key=lambda gt: min(self.dist(g, gt) for g in guesses))
             post = min(self.home_cells, key=lambda h: (max(self.dist(h, gt) for gt in their_gates),
