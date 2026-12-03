@@ -20,7 +20,7 @@ from contest.game import Directions, Actions
 # --- PARAMS START ---
 PARAMS = {
     'return_threshold': 6,     # food carried before the attacker heads home
-    'raid_threshold': 3,       # food carried before the defender ends a raid
+    'raid_threshold': 5,       # food carried before the defender ends a raid
     'passive_turns': 10,       # quiet turns before the defender goes out to raid
     'scared_switch': 6,        # scared for longer than this: the defender attacks instead
     'danger_radius': 1,        # cells around a ghost we refuse to step on
